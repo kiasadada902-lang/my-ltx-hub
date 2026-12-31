@@ -147,6 +147,7 @@ export async function claimResources(request, env, body) {
   const claimUser = claimAuth ? claimAuth.user : null;
   const qstate = await readQuotaState(request, env, claimUser);
   const claimed = qstate.codes.slice();
+  const fundedBonusCodes = qstate.bonusCodes.slice();
   const claimedSet = new Set(claimed);
   const results = [];
   const newCodes = [];
@@ -206,11 +207,23 @@ export async function claimResources(request, env, body) {
     }
   }
 
-  const quotaBefore = quotaPublic(qstate, claimed.length);
+  const dailyUsedBefore = claimed.length - fundedBonusCodes.length;
+  const quotaBefore = quotaPublic(qstate, dailyUsedBefore);
   // A batch is all-or-nothing for the daily quota.  The original client throws
   // away all results when the response is 429, so partially counting a batch
   // that never delivered its links would silently burn the user's allowance.
-  if (qstate.limit !== null && claimed.length + newCodes.length > qstate.limit) {
+  const dailyRemaining = qstate.limit === null
+    ? newCodes.length
+    : Math.max(0, qstate.limit - dailyUsedBefore);
+  const bonusNeeded = qstate.limit === null
+    ? 0
+    : Math.max(0, newCodes.length - dailyRemaining);
+  const bonusRemaining = Math.max(
+    0,
+    (Math.max(0, Number(qstate.monthlyBonus.limit) || 0)) -
+      Math.max(0, Number(qstate.monthlyBonus.used) || 0)
+  );
+  if (bonusNeeded > bonusRemaining) {
     return {
       status: 429,
       data: {
@@ -224,9 +237,41 @@ export async function claimResources(request, env, body) {
 
   const newlyClaimed = newCodes;
   const nextClaimed = claimed.concat(newlyClaimed);
+  const newlyBonusCodes = qstate.limit === null
+    ? []
+    : newCodes.slice(newCodes.length - bonusNeeded);
+  const nextBonusCodes = fundedBonusCodes.concat(newlyBonusCodes);
+  const nextMonthlyBonus = bonusNeeded > 0
+    ? Object.assign({}, qstate.monthlyBonus, {
+        used: (Number(qstate.monthlyBonus.used) || 0) + bonusNeeded,
+      })
+    : qstate.monthlyBonus;
   if (newlyClaimed.length && KV) {
     try {
-      await kvPut(KV, qstate.key, JSON.stringify(nextClaimed), { expirationTtl: 172800 });
+      await kvPut(
+        KV,
+        qstate.key,
+        JSON.stringify({ codes: nextClaimed, bonusCodes: nextBonusCodes }),
+        { expirationTtl: 172800 }
+      );
+      if (bonusNeeded > 0) {
+        try {
+          await writeMonthlyBonusState(env, qstate.uid, nextMonthlyBonus);
+        } catch (_) {
+          try {
+            await kvPut(
+              KV,
+              qstate.key,
+              JSON.stringify({ codes: claimed, bonusCodes: fundedBonusCodes }),
+              { expirationTtl: 172800 }
+            );
+          } catch (_) {}
+          return {
+            status: 503,
+            data: { error: '服务暂不可用，请稍后重试', reason: 'storage', quota: quotaBefore },
+          };
+        }
+      }
     } catch (_) {
       // Never hand out links when the quota could not be recorded.
       return {
@@ -235,7 +280,14 @@ export async function claimResources(request, env, body) {
       };
     }
   }
-  const quota = quotaPublic(qstate, nextClaimed.length);
+  const quota = quotaPublic(
+    Object.assign({}, qstate, {
+      codes: nextClaimed,
+      bonusCodes: nextBonusCodes,
+      monthlyBonus: nextMonthlyBonus,
+    }),
+    nextClaimed.length - nextBonusCodes.length
+  );
   const releaseToken = newlyClaimed.length
     ? await makeReleaseToken(request, qstate.day, newlyClaimed, claimUser)
     : '';
@@ -2917,8 +2969,62 @@ function quotaMonthInfo(nowMs) {
   const t = new Date(nowMs + 8 * 3600 * 1000);
   const y = t.getUTCFullYear();
   const m = t.getUTCMonth();
+  const pad = (n) => String(n).padStart(2, '0');
+  const month = y + '-' + pad(m + 1);
   const resetAt = Date.UTC(y, m + 1, 1, 0, 0, 0) - 8 * 3600 * 1000;
-  return { resetAt };
+  return { month, resetAt };
+}
+
+function monthlyBonusPublic(state) {
+  const limit = Math.max(0, Math.floor(Number(state && state.limit) || 0));
+  const used = Math.max(
+    0,
+    Math.min(limit, Math.floor(Number(state && state.used) || 0))
+  );
+  return {
+    limit,
+    remaining: limit - used,
+    used,
+    resetAt: (state && state.resetAt) || quotaMonthInfo(Date.now()).resetAt,
+  };
+}
+
+async function readMonthlyBonusState(env, uid, nowMs = Date.now()) {
+  const info = quotaMonthInfo(nowMs);
+  const base = { month: info.month, resetAt: info.resetAt, limit: 0, used: 0 };
+  const KV = env && env.LTX_KV;
+  if (!uid || !KV) return base;
+  try {
+    const raw = await KV.get('bonus:' + info.month + ':u:' + uid, 'json');
+    if (raw && typeof raw === 'object') {
+      const limit = Math.max(0, Math.floor(Number(raw.limit) || 0));
+      const used = Math.max(0, Math.min(limit, Math.floor(Number(raw.used) || 0)));
+      base.limit = limit;
+      base.used = used;
+    }
+  } catch (_) {}
+  return base;
+}
+
+async function writeMonthlyBonusState(env, uid, monthly) {
+  const KV = env && env.LTX_KV;
+  if (!uid || !KV) return false;
+  await kvPut(
+    KV,
+    'bonus:' + monthly.month + ':u:' + uid,
+    JSON.stringify({ month: monthly.month, limit: monthly.limit, used: monthly.used }),
+    { expirationTtl: 40 * 86400 }
+  );
+  return true;
+}
+
+async function grantMonthlyBonus(env, uid, count, nowMs = Date.now()) {
+  const current = await readMonthlyBonusState(env, uid, nowMs);
+  const next = Object.assign({}, current, {
+    limit: current.limit + Math.max(0, Math.floor(Number(count) || 0)),
+  });
+  await writeMonthlyBonusState(env, uid, next);
+  return next;
 }
 
 async function readQuotaState(request, env, user = null) {
@@ -2929,15 +3035,36 @@ async function readQuotaState(request, env, user = null) {
   const tier = uid ? accountQuotaTier(user) : 0;
   const key = 'claimq:' + day + ':' + (uid ? 'u:' + uid : ip);
   let codes = [];
+  let bonusCodes = [];
   const KV = env && env.LTX_KV;
   if (KV) {
     try {
       const raw = await KV.get(key, 'json');
       if (Array.isArray(raw)) codes = raw.filter((x) => typeof x === 'string');
-      else if (raw && Array.isArray(raw.codes)) codes = raw.codes.filter((x) => typeof x === 'string');
+      else if (raw && typeof raw === 'object') {
+        if (Array.isArray(raw.codes)) codes = raw.codes.filter((x) => typeof x === 'string');
+        if (Array.isArray(raw.bonusCodes)) {
+          bonusCodes = raw.bonusCodes.filter((x) => typeof x === 'string');
+        }
+      }
     } catch (_) {}
   }
-  return { key, day, resetAt, ip, uid, tier, limit: quotaLimitForTier(tier), codes };
+  codes = Array.from(new Set(codes));
+  const codeSet = new Set(codes);
+  bonusCodes = Array.from(new Set(bonusCodes.filter((x) => codeSet.has(x))));
+  const monthlyBonus = await readMonthlyBonusState(env, uid, now);
+  return {
+    key,
+    day,
+    resetAt,
+    ip,
+    uid,
+    tier,
+    limit: quotaLimitForTier(tier),
+    codes,
+    bonusCodes,
+    monthlyBonus,
+  };
 }
 
 function quotaPublic(state, used) {
@@ -2945,6 +3072,9 @@ function quotaPublic(state, used) {
   const tier = Number.isFinite(Number(state.tier)) ? Number(state.tier) : 0;
   const limit = state.limit === null ? null : (Number.isFinite(Number(state.limit)) ? Number(state.limit) : 60);
   const month = quotaMonthInfo(Date.now());
+  const monthlyBonus = monthlyBonusPublic(
+    state && state.monthlyBonus ? state.monthlyBonus : { limit: 0, used: 0, resetAt: month.resetAt }
+  );
   return {
     tier,
     used: n,
@@ -2952,17 +3082,13 @@ function quotaPublic(state, used) {
     remaining: limit === null ? null : Math.max(0, limit - n),
     day: state.day,
     resetAt: state.resetAt,
-    // The 2026-12-30 original client renders this optional block in the
-    // profile quota panel and adds its remaining value to dailyQuotaExceeded
-    // messages.  Resource-removal compensation is not available in this
-    // file-backed catalogue, so the contract is kept with a zero balance.
-    monthlyBonus: { limit: 0, remaining: 0, used: 0, resetAt: month.resetAt },
+    monthlyBonus,
   };
 }
 
 async function currentQuota(request, env, user = null) {
   const st = await readQuotaState(request, env, user);
-  return quotaPublic(st, st.codes.length);
+  return quotaPublic(st, st.codes.length - st.bonusCodes.length);
 }
 
 async function makeReleaseToken(request, day, codes, user = null) {
@@ -3510,11 +3636,46 @@ async function dispatch(method, url, request, env, body, ctx) {
     const allowed = new Set((claims.c || []).map((c) => String(c).toUpperCase()));
     const drop = new Set(codes.filter((c) => allowed.has(c)));
     const before = qstate.codes.length;
+    const beforeDailyUsed = before - qstate.bonusCodes.length;
     const kept = qstate.codes.filter((c) => !drop.has(c));
+    const keptBonusCodes = qstate.bonusCodes.filter((c) => !drop.has(c));
     const released = before - kept.length;
+    const bonusRefund = qstate.bonusCodes.filter((c) => drop.has(c)).length;
+    const nextMonthlyBonus = bonusRefund > 0
+      ? Object.assign({}, qstate.monthlyBonus, {
+          used: Math.max(0, (Number(qstate.monthlyBonus.used) || 0) - bonusRefund),
+        })
+      : qstate.monthlyBonus;
     if (KV && released > 0) {
       try {
-        await kvPut(KV, qstate.key, JSON.stringify(kept), { expirationTtl: 172800 });
+        await kvPut(
+          KV,
+          qstate.key,
+          JSON.stringify({ codes: kept, bonusCodes: keptBonusCodes }),
+          { expirationTtl: 172800 }
+        );
+        if (bonusRefund > 0) {
+          try {
+            await writeMonthlyBonusState(env, qstate.uid, nextMonthlyBonus);
+          } catch (_) {
+            try {
+              await kvPut(
+                KV,
+                qstate.key,
+                JSON.stringify({ codes: qstate.codes, bonusCodes: qstate.bonusCodes }),
+                { expirationTtl: 172800 }
+              );
+            } catch (_) {}
+            return {
+              status: 503,
+              data: {
+                error: '服务暂不可用，请稍后重试',
+                reason: 'storage',
+                quota: quotaPublic(qstate, beforeDailyUsed),
+              },
+            };
+          }
+        }
       } catch (_) {
         // Report storage failure rather than claiming a refund that was not
         // persisted.  The client will keep its previous quota display.
@@ -3523,14 +3684,26 @@ async function dispatch(method, url, request, env, body, ctx) {
           data: {
             error: '服务暂不可用，请稍后重试',
             reason: 'storage',
-            quota: quotaPublic(qstate, before),
+            quota: quotaPublic(qstate, beforeDailyUsed),
           },
         };
       }
     }
     return {
       status: 200,
-      data: { ok: true, released, codes: codes.filter((c) => drop.has(c)), quota: quotaPublic(qstate, kept.length) },
+      data: {
+        ok: true,
+        released,
+        codes: codes.filter((c) => drop.has(c)),
+        quota: quotaPublic(
+          Object.assign({}, qstate, {
+            codes: kept,
+            bonusCodes: keptBonusCodes,
+            monthlyBonus: nextMonthlyBonus,
+          }),
+          kept.length - keptBonusCodes.length
+        ),
+      },
     };
   }
 
@@ -3584,6 +3757,25 @@ async function dispatch(method, url, request, env, body, ctx) {
       return { status: 200, data: { ok: true, status: 'ok', data: { backend: 'pages-functions' } } };
     }
     return { status: 200, data: { ok: true, version: 'v4.6.0' } };
+  }
+
+  if (path === '/api/v2/monthly-bonus/grant' && method === 'POST') {
+    const uid = str(body && body.uid, 128);
+    const count = Number(body && body.count);
+    if (!uid || !Number.isInteger(count) || count < 1 || count > 1000) {
+      return { status: 400, data: { error: '参数无效', reason: 'invalidGrant' } };
+    }
+    if (!env || !env.LTX_KV) {
+      return { status: 503, data: { error: '服务暂不可用，请稍后重试', reason: 'storage' } };
+    }
+    const target = await readUser(env, uid);
+    if (!target) return { status: 404, data: { error: '用户不存在', reason: 'notFound' } };
+    try {
+      const next = await grantMonthlyBonus(env, uid, count);
+      return { status: 200, data: { ok: true, uid, count, monthlyBonus: monthlyBonusPublic(next) } };
+    } catch (_) {
+      return { status: 503, data: { error: '服务暂不可用，请稍后重试', reason: 'storage' } };
+    }
   }
 
   if (path.startsWith('/api/v2/')) {
