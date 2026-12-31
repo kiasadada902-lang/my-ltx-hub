@@ -274,6 +274,33 @@ def resolve_actresses(actresses, index):
     return resolved, unresolved
 
 
+def resolve_cached_entry(cached, index):
+    """Use the names resolved on the original fetch when replaying a cache.
+
+    A cache entry may be replayed by a workflow checkout whose catalogue does
+    not contain the freshly filled names yet (the previous run was never
+    uploaded).  Re-running name matching in that state would mark the entry
+    unresolved forever.  The stored resolution was already validated against
+    the local actor dictionary when it was created, so trust it on replay.
+    """
+    stored = cached.get("resolved")
+    stored_unresolved = cached.get("unresolved")
+    if isinstance(stored, list) and not stored_unresolved:
+        resolved = []
+        seen = set()
+        for raw in stored:
+            if not isinstance(raw, str):
+                continue
+            name = raw.strip()
+            if name and name not in seen:
+                seen.add(name)
+                resolved.append(name)
+        if resolved:
+            return resolved, []
+    actresses = cached.get("actresses") if isinstance(cached.get("actresses"), list) else []
+    return resolve_actresses(actresses, index)
+
+
 def search_code(client, code):
     variants = code_variants(code)
     tried = []
@@ -373,12 +400,19 @@ def main():
 
     stats = {"actors": 0}
     changed_any = False
+    started_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     cached_hits = 0
     skipped_missing = 0
     notfound_count = 0
     fetched = 0
     failed = 0
     budget_reached = False
+    cached_filled_codes = []
+    cached_skipped_existing = []
+    cached_unresolved = []
+    filled_codes = []
+    unresolved_codes = []
+    notfound_codes = []
     t0 = time.time()
     deadline = t0 + args.budget
     client = Fetcher(proxy, args.gap, deadline)
@@ -388,18 +422,24 @@ def main():
         cached = by_code.get(code)
         if isinstance(cached, dict):
             actresses = cached.get("actresses") if isinstance(cached.get("actresses"), list) else []
-            resolved, unresolved = resolve_actresses(actresses, local_index)
+            resolved, unresolved = resolve_cached_entry(cached, local_index)
             ready = bool(resolved) and (args.allow_partial or not unresolved)
             cached_hits += 1
             if ready:
                 if not it.get("actors"):
                     if not args.dry_run:
                         it["actors"] = resolved
+                        if cached.get("resolved") != resolved:
+                            cached["resolved"] = resolved
                     stats["actors"] += 1
                     changed_any = True
+                    cached_filled_codes.append(code)
                     print(("WOULD " if args.dry_run else "FILL ") + code
                           + " actors=" + ",".join(resolved), flush=True)
+                else:
+                    cached_skipped_existing.append(code)
                 continue
+            cached_unresolved.append([code, list(unresolved)])
             print("SKIP", code, "unresolved", ",".join(unresolved), flush=True)
             continue
         seen = not_found.get(code)
@@ -408,6 +448,7 @@ def main():
             continue
         pending.append((code, it))
 
+    pending_total = len(pending)
     if args.limit and args.limit > 0:
         pending = pending[:args.limit]
 
@@ -421,6 +462,7 @@ def main():
             url, variant, tried = search_code(client, code)
             if not url:
                 notfound_count += 1
+                notfound_codes.append(code)
                 if not args.dry_run:
                     not_found[code] = {"ts": now_ts, "tried": tried}
                     save_json(CACHE, cache)
@@ -429,6 +471,7 @@ def main():
             actresses = detail_actresses(client, url)
             if not actresses:
                 notfound_count += 1
+                notfound_codes.append(code)
                 if not args.dry_run:
                     not_found[code] = {
                         "ts": now_ts, "tried": tried, "reason": "no_actress",
@@ -450,7 +493,7 @@ def main():
             ready = bool(resolved) and (args.allow_partial or not unresolved)
             entry = {
                 "fetched_at": now_ts, "url": url, "search_variant": variant,
-                "actresses": rows, "unresolved": unresolved,
+                "actresses": rows, "resolved": resolved, "unresolved": unresolved,
             }
             if not args.dry_run:
                 by_code[code] = entry
@@ -462,11 +505,14 @@ def main():
                         it["actors"] = resolved
                     stats["actors"] += 1
                     changed_any = True
+                    filled_codes.append(code)
                     print(("WOULD " if args.dry_run else "FILL ") + code
                           + " actors=" + ",".join(resolved), flush=True)
                 else:
+                    cached_skipped_existing.append(code)
                     print("NOCHANGE", code, flush=True)
             else:
+                unresolved_codes.append([code, list(unresolved)])
                 print("UNRESOLVED", code, "slugs", ",".join(unresolved), flush=True)
             if not args.dry_run:
                 saved_since += 1
@@ -488,18 +534,40 @@ def main():
                 print("WARN stopping after 5 failures", flush=True)
                 break
 
+    elapsed = round(time.time() - t0, 1)
     if changed_any and not args.dry_run:
         data["updated_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         save_json(DATA, data)
     if not args.dry_run:
         cache["updated_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        cache["last_run"] = {
+            "started_at": started_at,
+            "updated_at": cache["updated_at"],
+            "targets": len(targets),
+            "pending_total": pending_total,
+            "pending": len(pending),
+            "fetched": fetched,
+            "cached_hits": cached_hits,
+            "filled_codes": filled_codes,
+            "cached_filled_codes": cached_filled_codes,
+            "cached_skipped_existing": cached_skipped_existing,
+            "cached_unresolved": cached_unresolved,
+            "unresolved_codes": unresolved_codes,
+            "not_found_codes": notfound_codes,
+            "stats": stats,
+            "failed": failed,
+            "budget_reached": budget_reached,
+            "requests": client.requests,
+            "elapsed": elapsed,
+        }
         save_json(CACHE, cache)
     print(json.dumps({
-        "targets": len(targets), "pending": len(pending), "fetched": fetched,
+        "targets": len(targets), "pending_total": pending_total,
+        "pending": len(pending), "fetched": fetched,
         "cached_hits": cached_hits, "changed": changed_any, "stats": stats,
         "not_found": notfound_count, "skipped_recent_misses": skipped_missing,
         "failed": failed, "budget_reached": budget_reached,
-        "requests": client.requests, "elapsed": round(time.time() - t0, 1),
+        "requests": client.requests, "elapsed": elapsed,
     }, ensure_ascii=False, indent=2))
 
 
