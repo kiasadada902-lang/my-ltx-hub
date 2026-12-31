@@ -280,6 +280,9 @@ export async function claimResources(request, env, body) {
       };
     }
   }
+  if (claimUser && claimUser.uid && newlyClaimed.length) {
+    await recordClaimHistory(env, claimUser.uid, newlyClaimed, qstate.day);
+  }
   const quota = quotaPublic(
     Object.assign({}, qstate, {
       codes: nextClaimed,
@@ -1877,15 +1880,33 @@ async function handleContributionAdmin(method, url, env, body) {
       const updated = await adjustUserContribution(env, authorUid, delta);
       if (!updated) return { status: 404, data: { error: '用户不存在', reason: 'notFound' } };
     }
+    let compensation = null;
+    if (kind === 'feedback' && action === 'accept' && record.code) {
+      try {
+        compensation = await grantFeedbackCompensation(env, record.code);
+      } catch (e) {
+        if (delta && authorUid) {
+          try { await adjustUserContribution(env, authorUid, invertContributionDelta(delta)); } catch (_) {}
+        }
+        throw e;
+      }
+    }
     record.status = kind === 'submission'
       ? (action === 'approve' ? 'approved' : 'rejected')
       : (action === 'accept' ? 'accepted' : 'rejected');
     record.reviewed_at = new Date().toISOString();
     if (action === 'reject' && authorUid && record.creditApplied === true) record.creditRefunded = true;
     if (kind === 'submission' && action === 'approve' && authorUid) record.creditApplied = true;
+    if (compensation && compensation.granted && compensation.granted.length) {
+      record.monthlyBonusCompensated = compensation.granted.length;
+      record.monthlyBonusCompensatedAt = new Date().toISOString();
+    }
     try {
       await kvPut(KV, key, JSON.stringify(record));
     } catch (e) {
+      if (compensation && compensation.rollback) {
+        try { await compensation.rollback(); } catch (_) {}
+      }
       if (delta && authorUid) {
         try { await adjustUserContribution(env, authorUid, invertContributionDelta(delta)); } catch (_) {}
       }
@@ -3025,6 +3046,145 @@ async function grantMonthlyBonus(env, uid, count, nowMs = Date.now()) {
   return next;
 }
 
+// Keep claim records in a small number of reverse-index buckets.  A batch
+// claim may contain up to 120 new codes, so one key per code/user would exceed
+// the Worker subrequest limit.  Eight buckets cap the extra work at 8 reads +
+// 8 writes for the largest batch while letting feedback review find claimants
+// with a single bucket read.  The record is also used to prevent the same
+// claim from being compensated more than once.
+const CLAIM_BUCKET_COUNT = 8;
+
+function claimBucketIndex(code) {
+  let h = 0;
+  const s = String(code || '').toUpperCase();
+  for (let i = 0; i < s.length; i++) h = (h * 33 + s.charCodeAt(i)) >>> 0;
+  return h % CLAIM_BUCKET_COUNT;
+}
+
+async function readClaimBucket(KV, index) {
+  const raw = await KV.get('claimbk:' + index, 'json');
+  return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+}
+
+async function writeClaimBucket(KV, index, bucket) {
+  await kvPut(KV, 'claimbk:' + index, JSON.stringify(bucket || {}));
+}
+
+async function recordClaimHistory(env, uid, codes, day) {
+  const KV = env && env.LTX_KV;
+  if (!KV || !uid || !Array.isArray(codes) || !codes.length || !day) return;
+  const groups = new Map();
+  for (const code of codes) {
+    const c = String(code || '').toUpperCase();
+    if (!c) continue;
+    const idx = claimBucketIndex(c);
+    if (!groups.has(idx)) groups.set(idx, []);
+    groups.get(idx).push(c);
+  }
+  for (const [idx, list] of groups.entries()) {
+    try {
+      const bucket = await readClaimBucket(KV, idx);
+      let changed = false;
+      for (const code of list) {
+        const entry = bucket[code] && typeof bucket[code] === 'object' ? bucket[code] : {};
+        const days = Array.isArray(entry[uid])
+          ? entry[uid].filter((d) => typeof d === 'string')
+          : [];
+        if (!days.includes(day)) {
+          days.push(day);
+          days.sort();
+          entry[uid] = days;
+          bucket[code] = entry;
+          changed = true;
+        }
+      }
+      if (changed) await writeClaimBucket(KV, idx, bucket);
+    } catch (_) {
+      // Claim logging must never block handing out a successfully paid link.
+    }
+  }
+}
+
+async function removeClaimHistory(env, uid, codes, day) {
+  const KV = env && env.LTX_KV;
+  if (!KV || !uid || !Array.isArray(codes) || !codes.length || !day) return;
+  const groups = new Map();
+  for (const code of codes) {
+    const c = String(code || '').toUpperCase();
+    if (!c) continue;
+    const idx = claimBucketIndex(c);
+    if (!groups.has(idx)) groups.set(idx, []);
+    groups.get(idx).push(c);
+  }
+  for (const [idx, list] of groups.entries()) {
+    try {
+      const bucket = await readClaimBucket(KV, idx);
+      let changed = false;
+      for (const code of list) {
+        const entry = bucket[code];
+        if (!entry || typeof entry !== 'object') continue;
+        if (!Array.isArray(entry[uid])) continue;
+        const days = entry[uid].filter((d) => d !== day);
+        if (days.length === entry[uid].length) continue;
+        if (days.length) entry[uid] = days;
+        else delete entry[uid];
+        if (Object.keys(entry).length) bucket[code] = entry;
+        else delete bucket[code];
+        changed = true;
+      }
+      if (changed) await writeClaimBucket(KV, idx, bucket);
+    } catch (_) {
+      // Best-effort cleanup; the quota refund has already been persisted.
+    }
+  }
+}
+
+async function grantFeedbackCompensation(env, code, nowMs = Date.now()) {
+  const KV = env && env.LTX_KV;
+  const c = String(code || '').toUpperCase();
+  if (!KV || !c) return { granted: [], rollback: async () => {} };
+  const idx = claimBucketIndex(c);
+  const bucket = await readClaimBucket(KV, idx);
+  const entry = bucket[c];
+  if (!entry || typeof entry !== 'object') return { granted: [], rollback: async () => {} };
+  const uids = Object.keys(entry).filter(
+    (uid) => Array.isArray(entry[uid]) && entry[uid].length > 0
+  );
+  if (!uids.length) return { granted: [], rollback: async () => {} };
+  const originalEntry = JSON.parse(JSON.stringify(entry));
+  const changed = [];
+  try {
+    for (const uid of uids) {
+      const before = await readMonthlyBonusState(env, uid, nowMs);
+      const after = Object.assign({}, before, {
+        limit: Math.max(0, Math.floor(Number(before.limit) || 0)) + 1,
+      });
+      await writeMonthlyBonusState(env, uid, after);
+      changed.push({ uid, before });
+    }
+    delete bucket[c];
+    await writeClaimBucket(KV, idx, bucket);
+  } catch (e) {
+    for (const item of changed.reverse()) {
+      try { await writeMonthlyBonusState(env, item.uid, item.before); } catch (_) {}
+    }
+    throw e;
+  }
+  return {
+    granted: uids.slice(),
+    rollback: async () => {
+      for (const item of changed.slice().reverse()) {
+        try { await writeMonthlyBonusState(env, item.uid, item.before); } catch (_) {}
+      }
+      try {
+        const current = await readClaimBucket(KV, idx);
+        if (!current[c] || typeof current[c] !== 'object') current[c] = originalEntry;
+        await writeClaimBucket(KV, idx, current);
+      } catch (_) {}
+    },
+  };
+}
+
 async function readQuotaState(request, env, user = null) {
   const now = Date.now();
   const { day, resetAt } = quotaDayInfo(now);
@@ -3689,12 +3849,16 @@ async function dispatch(method, url, request, env, body, ctx) {
         };
       }
     }
+    const releasedCodes = codes.filter((c) => drop.has(c));
+    if (releaseUser && releaseUser.uid && released > 0) {
+      await removeClaimHistory(env, releaseUser.uid, releasedCodes, qstate.day);
+    }
     return {
       status: 200,
       data: {
         ok: true,
         released,
-        codes: codes.filter((c) => drop.has(c)),
+        codes: releasedCodes,
         quota: quotaPublic(
           Object.assign({}, qstate, {
             codes: kept,
