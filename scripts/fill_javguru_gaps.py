@@ -5,11 +5,12 @@
 JavGuru's public search finds an article for a code, the article's Actress
 field links to romanised actress profiles, and each profile lists Japanese
 aliases.  Those aliases are matched against actor names already present in
-our catalogue.  When a profile has no local match but exposes exactly one
-unambiguous Han-character alias (no Latin letters or digits), that alias is
-accepted as a new actor name; profiles with multiple Japanese stage names
-are left unresolved.  The script never adds items or links and never
-overwrites an existing value.
+our catalogue.  When a profile has no local match, the first pure
+Han-character name in the profile's name/alias order (no Latin letters or
+digits) is accepted as the current Japanese stage name.  The first Japanese
+alias on a profile is the current stage name; later Han aliases are former
+names.  Other names without any Han stage name remain unresolved.  The
+script never adds items or links and never overwrites an existing value.
 
 Usage:
   python scripts/fill_javguru_gaps.py --limit 12 --budget 240 --gap 4.5
@@ -260,18 +261,16 @@ def match_local(name, index):
     return ""
 
 
-def unique_han_alias(row):
-    """Return a single unambiguous Japanese stage name, if there is one."""
-    candidates = []
-    for raw in row.get("aliases") or []:
+def profile_han_alias(row):
+    """Return the profile's first pure-Han stage name in name/alias order."""
+    for raw in [row.get("name")] + list(row.get("aliases") or []):
         name = clean_text(raw)
         if not name or not HAN_ALIAS_RE.search(name):
             continue
         if LATIN_OR_DIGIT_RE.search(name):
             continue
-        if name not in candidates:
-            candidates.append(name)
-    return candidates[0] if len(candidates) == 1 else ""
+        return name
+    return ""
 
 
 def resolve_actresses(actresses, index):
@@ -286,7 +285,7 @@ def resolve_actresses(actresses, index):
             if hit:
                 break
         if not hit:
-            hit = unique_han_alias(row)
+            hit = profile_han_alias(row)
         if hit:
             if hit not in resolved:
                 resolved.append(hit)
