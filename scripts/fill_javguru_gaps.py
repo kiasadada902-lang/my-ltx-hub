@@ -310,7 +310,7 @@ def resolve_actresses(actresses, index):
         if not hit:
             slug = str(row.get("slug") or "").strip().lower()
             override = ACTOR_OVERRIDES.get(slug)
-            if override and match_local(override, index):
+            if override:
                 hit = override
         if not hit:
             hit = profile_han_alias(row)
