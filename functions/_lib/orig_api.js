@@ -2623,9 +2623,21 @@ async function writeUser(env, user) {
   }
 }
 
-// Nickname uniqueness is indexed by name:<sha256>, while a scan over existing
-// users covers nicknames that were saved before this index was introduced.
+// Nickname uniqueness is indexed by name:<sha256>. Login and recovery
+// backfill missing entries for accounts that predate this index; profile
+// saves never scan all users because that exhausts Worker operations.
 // Returns null only when the account KV binding is unavailable.
+async function backfillNicknameIndex(env, user) {
+  const KV = env && env.LTX_KV;
+  if (!KV || !user) return;
+  const name = str(user.displayName, 80).trim();
+  if (!name) return;
+  try {
+    const key = 'name:' + (await sha256b64(name));
+    if (!(await KV.get(key))) await KV.put(key, user.uid);
+  } catch (_) {}
+}
+
 async function findNicknameOwner(env, name, key) {
   const KV = env && env.LTX_KV;
   if (!KV) return null;
@@ -2633,26 +2645,12 @@ async function findNicknameOwner(env, name, key) {
   if (indexed) {
     const indexedUser = await readUser(env, indexed);
     if (indexedUser && str(indexedUser.displayName, 80).trim() === name) return String(indexed);
-    await KV.delete(key);
+    try { await KV.delete(key); } catch (_) {}
   }
-  let cursor = '';
-  do {
-    const opts = { prefix: 'user:' };
-    if (cursor) opts.cursor = cursor;
-    const page = await KV.list(opts);
-    for (const entry of page.keys || []) {
-      const uid = String(entry.name || '').slice(5);
-      if (!uid) continue;
-      const existing = await KV.get(entry.name, 'json');
-      if (existing && str(existing.displayName, 80).trim() === name) {
-        const owner = String(existing.uid || uid);
-        await KV.put(key, owner);
-        return owner;
-      }
-    }
-    if (page.list_complete || !page.cursor || page.cursor === cursor) break;
-    cursor = page.cursor;
-  } while (cursor);
+  // Nicknames are stored in the per-name index.  Do not fall back to a full
+  // scan of every user record: that costs one KV read per account and makes
+  // a profile update fail once the user collection grows past the Worker
+  // operation limit.
   return '';
 }
 
@@ -3272,6 +3270,7 @@ async function handleAuth(method, url, request, env, body, ctx) {
       ok = hash === rec.pwHash;
     } catch (_) {}
     if (!ok) return { status: 401, data: { error: '邮箱或密码错误', reason: 'invalidCredentials' } };
+    await backfillNicknameIndex(env, rec);
     const sess = await createSession(env, rec, request, url);
     setCookie(sess.token, 2592000);
     return { status: 200, data: authPayload(rec) };
@@ -3445,6 +3444,7 @@ async function handleAuth(method, url, request, env, body, ctx) {
     } catch (_) {}
     const rec = uid ? await readUser(env, uid) : null;
     if (!rec) return { status: 401, data: { error: '恢复码无效', reason: 'invalidSyncCode' } };
+    await backfillNicknameIndex(env, rec);
     const sess = await createSession(env, rec, request, url);
     setCookie(sess.token, 2592000);
     return { status: 200, data: Object.assign(authPayload(rec), { mergedIntoCurrent: false }) };
