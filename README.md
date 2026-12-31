@@ -8,7 +8,7 @@
 
 ## 数据来源与同步管线
 
-本站目标是**功能与界面元素 1:1 复刻原站**，资源目录不要求与原站逐条一致，而是通过我们自己的多渠道**只采集有真实下载链接的 LTX 资源并不断丰富**：原站当前元数据快照提供高质量基础数据，再结合 xiaoma 镜像、liqman 每日 CSV、GitHub 镜像、sukebei LTX 磁力与按日领取的原站链接等自有渠道，当前 `data/movies.json` 保留 **12,043 条全部带真实链接**的作品并会继续增长（2026-12-30 通过原站登录账号额度领取新增 120 条；2026-12-31 通过 Nyaa LTX 检索新增 35 条）。新条目必须带有效下载链接才会入库，按资源文件指纹（ed2k 的 size+md4、magnet 的 btih）去重；没有链接的条目不进入目录。番号按零填充规范化去重（如 `JUR-081` = `JUR-81`）。
+本站目标是**功能与界面元素 1:1 复刻原站**，资源目录不要求与原站逐条一致，而是通过我们自己的多渠道**只采集有真实下载链接的 LTX 资源并不断丰富**：原站当前元数据快照提供高质量基础数据，再结合 xiaoma 镜像、liqman 每日 CSV、GitHub 镜像、sukebei LTX 磁力与按日领取的原站链接等自有渠道，当前 `data/movies.json` 保留 **12,046 条全部带真实链接**的作品并会继续增长（2026-12-30 通过原站登录账号额度领取新增 120 条；2026-12-31 通过 Nyaa LTX 检索新增 38 条）。新条目必须带有效下载链接才会入库，按资源文件指纹（ed2k 的 size+md4、magnet 的 btih）去重；没有链接的条目不进入目录。番号按零填充规范化去重（如 `JUR-081` = `JUR-81`）。
 
 | 来源 | 用途 | 方式 |
 | --- | --- | --- |
@@ -50,6 +50,7 @@
 - **评论区与优质评论计分**：登录账号评论绑定 `authorUid`，读取时返回当前昵称与按贡献值计算的实时等级；游客评论继续按 `client` 标识。点赞按账号（游客按 `client`）去重并阻止自赞。登录账号发表不少于 15 字的评论后，作者立即获得 +1 贡献值，并被点赞每条有效赞再计 +0.5 贡献值；同一作品每个账号每日只计一条（基础分和点赞分共用名额）、每个账号每日最多计 10 条，单条评论最多计 100 个赞。取消点赞扣回对应 0.5 分；管理员删除评论时扣回基础分与全部已计点赞分，并释放当日名额。历史游客评论不追溯计分。
 - **资源提交（`/api/submissions`）**：每次最多 200 行，链接可以是 `ed2k://|file|...` 或 `magnet:?xt=urn:btih:...`（裸磁力链接需附带 `{link, code}` 中的番号）。服务端按原站规则规范化番号并校验链接，按 BTIH/ED2K MD4 指纹和规范化番号去重；已在目录中或已排队的状态计入 `known`，格式错误或与已有指纹冲突的行原样返回在 `unrecognized`。新链接写入 KV 待审队列并返回 `{approved, queued, known, unrecognized, ids}`；登录账号每新增一条有效待审链接立即计 `+3` 贡献值且 `submissions` 计数 +1，重复、已存在、无法识别及游客提交不计分。当前目录为静态数据，暂不自动入库，因此 `approved` 恒为 0，审核通过后再由同步流程补充。与原站 r24 更新日志一致，同一登录账号（游客按 IP）滚动 1 小时内最多提交 1,000 条链接，按通过基础行数校验的提交行数计算；超限返回 `429 {error:"提交过于频繁，请稍后重试", reason:"rate", retry_after}`，不会写入待审队列或增加贡献值。
 - **投稿/反馈审核（管理员 API）**：`GET /api/v2/contributions/pending?kind=submission|feedback&limit=20` 扫描全部待审记录并按创建时间倒序（最新优先）返回，`total` 为匹配的待审总数（反馈列表只含带链接的记录，包含 `note`/`evidence`/作者字段）；`POST /api/v2/contributions/review`，请求体为 `{kind, id, action}`：`submission` 支持 `approve`/`reject`，`feedback` 支持 `accept`/`reject`。审核只允许 `pending` 状态（重复审核返回 409 `invalidState`，未知记录 404）：`approve` 仅将 `approvedSubmissions` 计数 +1（旧版未记分且有作者记录的投稿在通过时补记 `+3` 与 `submissions`），`reject` 对有临时计分的投稿扣回 3 分并标记 `creditRefunded`；`accept` 将 `acceptedFeedback` +1，`reject` 扣回反馈临时分 2 分。驳回不减少 `submissions`/`feedback` 总计数，原因与规则中的“未通过、被驳回时自动扣回对应分数”一致。
+- **建议反馈（`/api/suggestions`）**：`POST {body, hp, client}`；隐藏蜜罐字段 `hp` 非空返回 403 `blocked`；`body` 去空白后为空返回 400 `empty`（“请输入建议或反馈内容”）；纯符号/重复灌水返回 400 `junk`（“请输入有意义的建议内容”）；超过 500 个字符返回 400 `tooLong`。按 `client`（缺省回退客户端 IP）在 KV 中记录状态：15 秒冷却返回 429 `cooldown`，滚动 10 分钟最多 5 条返回 429 `rate`，10 分钟内相同内容返回 409 `dup`，均带 `retry_after`（秒）。通过校验后写入 `feedback:<id>`（无 `links`，不进入带链接反馈审核队列）。原站前端弹窗的错误 `reason` / `retry_after` 契约已对齐，具体冷却、频率窗口阈值为本实现策略。
 - **KV 写入限流**：Cloudflare KV 对同一键每秒写入有上限；账户贡献值、评论/片单状态、资源领取/退还额度等高频共享键遇到 429 时最多退避重试 3 次（约 1.1s / 1.6s / 2.1s），避免快速连续操作直接返回 500。
 - **加密响应格式**：`/api/items*` 与 `/api/lists*` 支持 `X-LTX-Accept-Format: bin-v2` 二进制密文（`application/vnd.ltx.encrypted+bin`，≥1KB 时 gzip）；其余接口返回 v1 JSON 密文（`application/vnd.ltx.encrypted+json`）。登录/注册/恢复等接口通过密文响应同时下发 `Set-Cookie`。
 - 普通（未带会话头）的 `/api/*` 请求由 `functions/api/[[path]].js` 路由到 `functions/_lib/legacy_api.js`，保证旧版前端继续可用。

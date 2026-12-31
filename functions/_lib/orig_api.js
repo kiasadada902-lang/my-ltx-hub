@@ -1465,22 +1465,100 @@ async function handleSubmissions(method, url, request, env, body) {
   };
 }
 
+function suggestionLooksJunk(text) {
+  const compact = String(text || "").replace(/\s+/g, "");
+  const chars = Array.from(compact);
+  if (chars.length < 2) return true;
+  if (!/[A-Za-z0-9\u0080-\uFFFF]/.test(compact)) return true;
+  const distinct = new Set(chars).size;
+  if (chars.length >= 4 && distinct <= 1) return true;
+  if (chars.length >= 8 && distinct / chars.length < 0.08) return true;
+  return false;
+}
+
 async function handleSuggestions(method, url, request, env, body) {
   const KV = env && env.LTX_KV;
   if (url.pathname === '/api/suggestions' && method === 'POST') {
     const b = body || {};
-    const text = str(b.body || b.message || b.content, 2000);
-    if (!text) return { status: 400, data: { reason: 'empty' } };
+    if (b.hp != null && String(b.hp).trim() !== '') {
+      return { status: 403, data: { error: '当前无法提交反馈', reason: 'blocked' } };
+    }
+    const text = String(b.body ?? b.message ?? b.content ?? '').trim();
+    if (!text) return { status: 400, data: { error: '请输入建议或反馈内容', reason: 'empty' } };
+    if (suggestionLooksJunk(text)) {
+      return { status: 400, data: { error: '请输入有意义的建议内容', reason: 'junk' } };
+    }
+    if (Array.from(text).length > 500) {
+      return { status: 400, data: { error: '最多 500 字', reason: 'tooLong', max: 500 } };
+    }
+    const clientLabel = str(b.client, 128) || 'anon';
+    const clientBucket = clientLabel !== 'anon' ? clientLabel : 'ip:' + clientIpOf(request);
+    const now = Date.now();
+    const COOLDOWN_MS = 15000;
+    const RATE_WINDOW_MS = 10 * 60 * 1000;
+    const RATE_MAX = 5;
+    const DUP_WINDOW_MS = 10 * 60 * 1000;
+    let stateKey = '';
+    let pendingState = null;
+    if (KV) {
+      stateKey = 'sug:state:' + (await sha256b64(clientBucket));
+      let state = null;
+      try { state = await KV.get(stateKey, 'json'); } catch (_) {}
+      if (!state || typeof state !== 'object') state = {};
+      const lastAt = Number(state.lastAt) || 0;
+      const left = COOLDOWN_MS - (now - lastAt);
+      if (lastAt && left > 0) {
+        return {
+          status: 429,
+          data: { error: '提交太快了，请稍后再试', reason: 'cooldown', retry_after: Math.max(1, Math.ceil(left / 1000)) },
+        };
+      }
+      const recent = (Array.isArray(state.recent) ? state.recent : [])
+        .map(Number)
+        .filter((t) => Number.isFinite(t) && t <= now && now - t < RATE_WINDOW_MS)
+        .sort((a, b) => a - b);
+      if (recent.length >= RATE_MAX) {
+        const oldest = recent[Math.max(0, recent.length - RATE_MAX)];
+        return {
+          status: 429,
+          data: {
+            error: '提交过于频繁，请稍后再试',
+            reason: 'rate',
+            retry_after: Math.max(1, Math.ceil((oldest + RATE_WINDOW_MS - now) / 1000)),
+          },
+        };
+      }
+      const seen = (Array.isArray(state.hashes) ? state.hashes : [])
+        .filter((x) => x && typeof x.h === 'string' && Number.isFinite(Number(x.at)) && now - Number(x.at) < DUP_WINDOW_MS);
+      const contentHash = await sha256b64(text);
+      if (seen.some((x) => x.h === contentHash)) {
+        return { status: 409, data: { error: '已收到相同建议，感谢反馈', reason: 'dup' } };
+      }
+      pendingState = {
+        lastAt: now,
+        recent: [...recent, now],
+        hashes: [...seen, { h: contentHash, at: now }].slice(-20),
+      };
+    }
     const id = Date.now();
     const item = {
       id,
       kind: str(b.kind || b.type, 40) || 'suggestion',
       body: text,
-      client: str(b.client, 128) || 'anon',
+      client: clientLabel,
       status: 'new',
       created_at: new Date().toISOString(),
     };
-    if (KV) await KV.put('feedback:' + id, JSON.stringify(item));
+    if (KV) {
+      try {
+        await kvPut(KV, 'feedback:' + id, JSON.stringify(item));
+        if (pendingState) {
+          await kvPut(KV, stateKey, JSON.stringify(pendingState), { expirationTtl: 3600 });
+        }
+      } catch (e) {
+        return { status: 503, data: { error: '提交失败，请稍后再试', reason: 'storage' } };
+      }
+    }
     return { status: 200, data: { ok: true, id } };
   }
   return null;
