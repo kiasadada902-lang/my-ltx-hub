@@ -1,0 +1,18 @@
+{
+  "schema": 1,
+  "description": "Curated JavGuru actress-slug to Japanese-name overrides. Names must already exist in the local actor dictionary; used only when the public profile has no Japanese alias that matches it.",
+  "overrides": {
+    "moriyama-akari": {
+      "name": "森山あかり",
+      "note": "JavGuru romanised slug matches the existing local actress 森山あかり; local catalogue has this performer."
+    },
+    "kiyono-miyori": {
+      "name": "清乃みより",
+      "note": "JavGuru romanised slug matches the existing local actress 清乃みより (also romanised Seino Miyori); local catalogue has this performer."
+    },
+    "hazuki-mayu": {
+      "name": "葉月まゆ",
+      "note": "JavGuru romanised slug matches the existing local actress 葉月まゆ; local catalogue has this performer."
+    }
+  }
+}

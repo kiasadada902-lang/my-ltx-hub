@@ -9,7 +9,10 @@ our catalogue.  When a profile has no local match, the first pure
 Han-character name in the profile's name/alias order (no Latin letters or
 digits) is accepted as the current Japanese stage name.  The first Japanese
 alias on a profile is the current stage name; later Han aliases are former
-names.  Other names without any Han stage name remain unresolved.  The
+names.  A small, manually verified slug-to-name override table is used before
+the first-Han heuristic when a romanised profile has no Japanese alias that
+matches the local dictionary.  Other names without any Han stage name remain
+unresolved.  The
 script never adds items or links and never overwrites an existing value.
 
 Usage:
@@ -32,6 +35,7 @@ from datetime import datetime, timezone
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA = os.path.join(ROOT, "data", "movies.json")
 CACHE = os.path.join(ROOT, "data", "javguru-gap-cache.json")
+ACTOR_ALIASES = os.path.join(ROOT, "scripts", "javguru-actor-aliases.json")
 BASE = "https://jav.guru"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36")
@@ -273,6 +277,25 @@ def profile_han_alias(row):
     return ""
 
 
+def load_actor_overrides():
+    try:
+        with open(ACTOR_ALIASES, encoding="utf-8") as f:
+            obj = json.load(f)
+        raw = obj.get("overrides") if isinstance(obj, dict) else {}
+        out = {}
+        for slug, ent in (raw or {}).items():
+            if isinstance(ent, dict):
+                name = clean_text(ent.get("name"))
+                if slug and name:
+                    out[str(slug).strip().lower()] = name
+        return out
+    except Exception:
+        return {}
+
+
+ACTOR_OVERRIDES = load_actor_overrides()
+
+
 def resolve_actresses(actresses, index):
     resolved = []
     unresolved = []
@@ -284,6 +307,11 @@ def resolve_actresses(actresses, index):
             hit = match_local(name, index)
             if hit:
                 break
+        if not hit:
+            slug = str(row.get("slug") or "").strip().lower()
+            override = ACTOR_OVERRIDES.get(slug)
+            if override and match_local(override, index):
+                hit = override
         if not hit:
             hit = profile_han_alias(row)
         if hit:
