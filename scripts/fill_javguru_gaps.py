@@ -5,8 +5,11 @@
 JavGuru's public search finds an article for a code, the article's Actress
 field links to romanised actress profiles, and each profile lists Japanese
 aliases.  Those aliases are matched against actor names already present in
-our catalogue.  The script never adds items or links and never overwrites an
-existing value.
+our catalogue.  When a profile has no local match but exposes exactly one
+unambiguous Han-character alias (no Latin letters or digits), that alias is
+accepted as a new actor name; profiles with multiple Japanese stage names
+are left unresolved.  The script never adds items or links and never
+overwrites an existing value.
 
 Usage:
   python scripts/fill_javguru_gaps.py --limit 12 --budget 240 --gap 4.5
@@ -32,6 +35,8 @@ BASE = "https://jav.guru"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36")
 ACTRESS_CACHE_TTL = 30 * 86400
+HAN_ALIAS_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+LATIN_OR_DIGIT_RE = re.compile(r"[A-Za-z0-9]")
 
 
 class BudgetExceeded(Exception):
@@ -255,6 +260,20 @@ def match_local(name, index):
     return ""
 
 
+def unique_han_alias(row):
+    """Return a single unambiguous Japanese stage name, if there is one."""
+    candidates = []
+    for raw in row.get("aliases") or []:
+        name = clean_text(raw)
+        if not name or not HAN_ALIAS_RE.search(name):
+            continue
+        if LATIN_OR_DIGIT_RE.search(name):
+            continue
+        if name not in candidates:
+            candidates.append(name)
+    return candidates[0] if len(candidates) == 1 else ""
+
+
 def resolve_actresses(actresses, index):
     resolved = []
     unresolved = []
@@ -266,6 +285,8 @@ def resolve_actresses(actresses, index):
             hit = match_local(name, index)
             if hit:
                 break
+        if not hit:
+            hit = unique_han_alias(row)
         if hit:
             if hit not in resolved:
                 resolved.append(hit)
@@ -431,6 +452,7 @@ def main():
                         it["actors"] = resolved
                         if cached.get("resolved") != resolved:
                             cached["resolved"] = resolved
+                        cached["unresolved"] = list(unresolved)
                     stats["actors"] += 1
                     changed_any = True
                     cached_filled_codes.append(code)
