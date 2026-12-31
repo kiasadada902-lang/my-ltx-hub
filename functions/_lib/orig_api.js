@@ -2840,17 +2840,17 @@ function applySnapshot(user, snapshot) {
 }
 
 // Mirrors the original client's level/quota table:
-//   guest = 60/day; Lv.1..Lv.5 = 120/240/480/960/1920; Lv.6 = unlimited.
-const QUOTA_TIER_LIMITS = [60, 120, 240, 480, 960, 1920, null];
-const ACCOUNT_LEVEL_MIN_SCORES = [0, 50, 200, 500, 1200, 3000];
+//   guest = 60/day; Lv.1..Lv.5 = null/null/null/null/null; Lv.6 = unlimited.
+const QUOTA_TIER_LIMITS = [60, null, null, null, null, null, null];
+const ACCOUNT_LEVEL_MIN_SCORES = [0, null, null, null, null, null];
 const QUOTA_TIER_COLLECTION_CAPS = [
   { fav_actor: 20, block_actor: 20, expect: 20 },
-  { fav_actor: 60, block_actor: 60, expect: 60 },
-  { fav_actor: 120, block_actor: 120, expect: 160 },
-  { fav_actor: 240, block_actor: 240, expect: 400 },
-  { fav_actor: 480, block_actor: 480, expect: 800 },
-  { fav_actor: 1000, block_actor: 1000, expect: 1600 },
-  { fav_actor: 2000, block_actor: 2000, expect: 4000 },
+  { fav_actor: 60, block_actor: null, expect: null },
+  { fav_actor: 120, block_actor: null, expect: null },
+  { fav_actor: 240, block_actor: null, expect: null },
+  { fav_actor: 480, block_actor: null, expect: null },
+  { fav_actor: 1000, block_actor: null, expect: null },
+  { fav_actor: 2000, block_actor: null, expect: null },
 ];
 
 function quotaTierForScore(score) {
@@ -3375,6 +3375,7 @@ async function handleAuth(method, url, request, env, body, ctx) {
   }
 
   if (path === '/api/auth/register' && method === 'POST') {
+    return { status: 403, data: { error: '注册已关闭', reason: 'register_disabled' } };
     if (!KV) return { status: 503, data: { error: '账号服务尚未启用', reason: 'kv' } };
     const email = str(b.email, 254).trim().toLowerCase();
     const password = typeof b.password === 'string' ? b.password : '';
