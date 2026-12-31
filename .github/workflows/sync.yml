@@ -62,6 +62,9 @@ jobs:
         timeout-minutes: 6
         run: python scripts/fill_javtrailers_gaps.py --limit 60 --budget 180 --gap 0.8 --missing-ttl 7
 
+      - name: 清理占位演员（JavGuru 补全前）
+        run: python scripts/clean_actors.py
+
       - name: 从 JavGuru 补齐缺失演员（仅既有作品，仅填空白字段）
         continue-on-error: true
         timeout-minutes: 8
