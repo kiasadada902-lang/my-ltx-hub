@@ -23,11 +23,12 @@
 | `javdb.com` / `javdb570.com` | 补全既有作品已公开的标题、中文标题、日期、片商、导演、演员、封面、题材、评分 | 仅匿名访问公开详情页 `/v/<vid>`，不登录、不发送账号 Cookie；只填空白字段、按已知视频 ID 限速缓存。**不再执行按番号批量搜索，也不使用或配置 JavDB 登录 Cookie**；JavDB 搜索补齐已停用 |
 | `www.javbus.com` | 补全缺少 JavDB 视频 ID 作品的题材、演员、片商、导演、日期、封面 | `scripts/fill_javbus_gaps.py`：抓取详情页 `/CODE`，类别标签映射回官方题材代码，仅填空白字段，逐条限速并缓存于 `data/javbus-gap-cache.json`；无 JavBus 链接的作品按番号 `/CODE` 直查（404 记录 7 天负缓存），带数字前缀的素人番号（如 `420POW-097`）直查 404 时自动回退到去掉前缀的番号（`POW-097`）；支持代理（`JAVBUS_PROXY` / `HTTPS_PROXY`） |
 | `javtrailers.com` | 补全公开工作中的日文标题、中文标题、发行日期、片商、演员、题材、封面 | `scripts/fill_javtrailers_gaps.py`：公开搜索页按番号精确匹配内容 ID，再读取视频详情页公开 Nuxt 数据；**仅填现有作品的空白字段，不新增作品、不写入任何链接**。题材类别只映射到本地题材字典中唯一的官方代码，未知或有歧义的标签直接跳过；过滤含假名、异常拉丁词或句读前空格的疑似机翻中文标题；逐条限速，缓存于 `data/javtrailers-gap-cache.json`；支持代理（`JAVTRAILERS_PROXY` / `HTTPS_PROXY`） |
+| `jav.guru` | 只补全公开作品缺失的演员 | `scripts/fill_javguru_gaps.py`：公开搜索按番号定位文章，读取文章 Actress 栏并访问女优公开页，用 Alias 中的日文名匹配目录**已有**演员字典；**仅填既有作品的空白 `actors` 字段，不新增作品、不覆盖已有值、不写标题/片商/日期，也不写入任何链接**。无法映射到现有演员字典的名字会保留在缓存中等待后续重试；每请求间隔 4.5 秒，429 自动退避，缓存于 `data/javguru-gap-cache.json`；支持代理（`JAVGURU_PROXY` / `HTTPS_PROXY`） |
 | `www.subtitlecat.com` | 补全中文字幕下载链接 | 搜索页 + 字幕页，完整番号匹配且仅接受 zh-CN / zh-TW / chs |
 | `cf.javfree.me` | 补全长截图 | 探测 `HLIC/<CODE>-demosaic.jpeg`，经 `/api/img` 代理 |
 | MGS / Knights / MAX-A / S1 / Up-timely | 补全官方无水印封面 | 官方页面与 CDN 探测，写入封面映射 |
 
-同步任务由 `.github/workflows/sync.yml` 每 6 小时执行一次（UTC 01:09 / 07:09 / 13:09 / 19:09）；其中 01:09 UTC 这轮排在 liqman 每日快照发布（通常 00:20–00:50 UTC）之后，当天新增能第一时间进入目录。sukebei LTX 补链、公开 JavDB / JavBus / JavTrailers 与字幕/截图回填均按时间预算限量运行，失败不会阻断主数据同步。JavDB 只匿名访问公开页面，不使用账号 Cookie。每次构建前由 `scripts/audit_catalog.py` 校验硬性规则（全部有链、无重复番号/指纹、无坏题材、无占位封面），审计不通过时工作流不会提交目录。
+同步任务由 `.github/workflows/sync.yml` 每 6 小时执行一次（UTC 01:09 / 07:09 / 13:09 / 19:09）；其中 01:09 UTC 这轮排在 liqman 每日快照发布（通常 00:20–00:50 UTC）之后，当天新增能第一时间进入目录。sukebei LTX 补链、公开 JavDB / JavBus / JavTrailers / JavGuru 与字幕/截图回填均按时间预算限量运行，失败不会阻断主数据同步。JavDB 只匿名访问公开页面，不使用账号 Cookie。每次构建前由 `scripts/audit_catalog.py` 校验硬性规则（全部有链、无重复番号/指纹、无坏题材、无占位封面），审计不通过时工作流不会提交目录。
 
 > 渠道准入核验：`qiucx/my-ltx-hub` 的 133 条新增作品经 sukebei 种子标题核验为普通 JAV（`[Reducing Mosaic]`/`[FHD]`/WEB-DL 等，无 LTX 标识），已拒绝新增；`Keylee1989/avplay-plus` 中 4,260 条 LTX 标记资源与现有目录的番号和 ed2k 指纹完全重复，无新增。无链接或非 LTX 资源一律不入库。
 
@@ -86,7 +87,7 @@
    - 批量导出面板（一键复制全部链接、统计累计下载总容量）。
    - 直连 **Aria2 RPC**、**115 云下载**。
 4. **全自动云端同步（无需手动干预）**：
-   - 主数据来自 LTX 每日全量快照，多镜像补充元数据，JavDB / JavBus / JavTrailers / SubtitleCat / JavFree 按预算补齐空白字段。
+- 主数据来自 LTX 每日全量快照，多镜像补充元数据，JavDB / JavBus / JavTrailers / JavGuru / SubtitleCat / JavFree 按预算补齐空白字段。
    - 内置 `.github/workflows/sync.yml`，在 GitHub Actions 云端**每 6 小时自动巡检一次**，新资源去重入库后自动重建分片并触发 Cloudflare 部署。
 
 ---
